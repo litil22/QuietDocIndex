@@ -1,6 +1,7 @@
 """Real filesystem and SQLite integration tests using synthetic documents only."""
 
 import contextlib
+import errno
 import io
 import json
 import os
@@ -127,11 +128,58 @@ class WorkspaceTests(unittest.TestCase):
             ("sub/notes.md", "ok", b"hello"),
         ])
 
+    def test_portable_scanner_uses_fresh_file_identity(self):
+        # Windows DirEntry.stat reports zero st_dev/st_ino, unlike os.stat and
+        # os.fstat. Simulate that documented behavior using real local files.
+        self.put("notes.md", "hello")
+        real_scandir = os.scandir
+
+        class WindowsStyleEntry:
+            def __init__(self, entry):
+                self.entry = entry
+                self.name = entry.name
+
+            def stat(self, **kwargs):
+                fields = list(self.entry.stat(**kwargs))
+                fields[1:4] = [0, 0, 0]
+                return os.stat_result(fields)
+
+            def is_symlink(self):
+                return self.entry.is_symlink()
+
+        @contextlib.contextmanager
+        def windows_style_scandir(path):
+            with real_scandir(path) as entries:
+                yield [WindowsStyleEntry(entry) for entry in entries]
+
+        with patch("quietdocindex.index.os.scandir", windows_style_scandir):
+            rows = list(_walk_path(self.root.resolve(), Path(), set(), 100, 0))
+        self.assertEqual(rows, [("notes.md", "ok", b"hello")])
+
+    def test_portable_scanner_rejects_mismatched_open_file_identity(self):
+        source = self.put("notes.md", "hello")
+        outside = self.base / "outside.md"
+        outside.write_text("outside", encoding="utf-8")
+        real_open = os.open
+
+        def replaced_open(path, *args, **kwargs):
+            # Simulate a path replacement just as the scanner opens the file.
+            return real_open(outside if Path(path) == source.resolve() else path, *args, **kwargs)
+
+        with patch("quietdocindex.index.os.open", replaced_open):
+            with self.assertRaisesRegex(IndexErrorInfo, "File changed"):
+                list(_walk_path(self.root.resolve(), Path(), set(), 100, 0))
+
     @unittest.skipUnless(os.name == "posix", "POSIX raw path bytes required")
     def test_non_utf8_filename_is_skipped(self):
         raw = os.fsencode(self.root) + b"/broken-\xff.md"
-        with open(raw, "wb") as stream:
-            stream.write(b"secret")
+        try:
+            with open(raw, "wb") as stream:
+                stream.write(b"secret")
+        except OSError as exc:
+            if exc.errno != errno.EILSEQ:
+                raise
+            self.skipTest("Filesystem requires valid Unicode filenames.")
         self.put("valid.md", "hello")
         result = index_directory(self.root, self.db)
         self.assertEqual(result["skipped"], {"invalid_path": 1})

@@ -183,8 +183,11 @@ def _walk_path(
         except UnicodeEncodeError:
             yield rel.as_posix(), "invalid_path", None
             continue
-        info = entry.stat(follow_symlinks=False)
-        if entry.is_symlink() or _reparse(info):
+        target = root / rel
+        # On Windows, DirEntry.stat() has zero st_dev/st_ino. A fresh path
+        # stat supplies the identity that can be compared with the descriptor.
+        info = target.stat(follow_symlinks=False)
+        if stat.S_ISLNK(info.st_mode) or _reparse(info):
             yield rel.as_posix(), "symlink", None
             continue
         if stat.S_ISDIR(info.st_mode):
@@ -195,14 +198,20 @@ def _walk_path(
         if not stat.S_ISREG(info.st_mode):
             yield rel.as_posix(), "unsupported", None
             continue
-        target = root / rel
         if target.resolve(strict=True) != target:
             raise IndexErrorInfo(f"File changed while scanning: {rel}")
         fd = os.open(target, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             current = target.stat(follow_symlinks=False)
             opened = os.fstat(fd)
-            if _reparse(current) or not os.path.samestat(info, opened) or not os.path.samestat(current, opened):
+            if (
+                not stat.S_ISREG(current.st_mode)
+                or not stat.S_ISREG(opened.st_mode)
+                or _reparse(current)
+                or _reparse(opened)
+                or not os.path.samestat(info, opened)
+                or not os.path.samestat(current, opened)
+            ):
                 raise IndexErrorInfo(f"File changed while scanning: {rel}")
         except BaseException:
             os.close(fd)
