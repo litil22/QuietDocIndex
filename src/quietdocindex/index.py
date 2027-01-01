@@ -47,6 +47,14 @@ def _reparse(st: os.stat_result) -> bool:
     return bool(getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400))
 
 
+def _hidden_attributes(st: os.stat_result) -> bool:
+    """Recognize native hidden attributes in addition to dot-prefixed names."""
+    return bool(
+        getattr(st, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_HIDDEN", 0x2)
+        or getattr(st, "st_flags", 0) & getattr(stat, "UF_HIDDEN", 0x8000)
+    )
+
+
 @contextmanager
 def database(path: Path, *, create: bool = False, write: bool = False) -> Iterator[sqlite3.Connection]:
     path = _database_path(path)
@@ -137,6 +145,10 @@ def _walk_fd(
         rel = relative / entry.name
         if _excluded(entry.name, rel, excluded):
             continue
+        # BSD/macOS exposes native hidden flags; avoid extra stat calls on
+        # POSIX systems that do not provide them.
+        if hasattr(os.stat_result, "st_flags") and _hidden_attributes(entry.stat(follow_symlinks=False)):
+            continue
         try:
             entry.name.encode("utf-8")
         except UnicodeEncodeError:
@@ -187,6 +199,8 @@ def _walk_path(
         # On Windows, DirEntry.stat() has zero st_dev/st_ino. A fresh path
         # stat supplies the identity that can be compared with the descriptor.
         info = target.stat(follow_symlinks=False)
+        if _hidden_attributes(info):
+            continue
         if stat.S_ISLNK(info.st_mode) or _reparse(info):
             yield rel.as_posix(), "symlink", None
             continue

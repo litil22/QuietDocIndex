@@ -6,6 +6,7 @@ import io
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -127,6 +128,67 @@ class WorkspaceTests(unittest.TestCase):
             ("link.md", "symlink", None),
             ("sub/notes.md", "ok", b"hello"),
         ])
+
+    def test_portable_scanner_excludes_windows_hidden_attributes(self):
+        # Simulate FILE_ATTRIBUTE_HIDDEN with real synthetic files even on POSIX.
+        hidden_file = self.put("not-dot.md", "hidden content").resolve()
+        hidden_dir = self.put("hidden-directory/inside.md", "hidden child").parent.resolve()
+        self.put("visible.md", "visible")
+        real_stat = Path.stat
+
+        class AttributeStat:
+            st_file_attributes = stat.FILE_ATTRIBUTE_HIDDEN
+
+            def __init__(self, actual):
+                self.actual = actual
+
+            def __getattr__(self, name):
+                return getattr(self.actual, name)
+
+        def hidden_stat(path, *args, **kwargs):
+            actual = real_stat(path, *args, **kwargs)
+            if path in (hidden_file, hidden_dir):
+                return AttributeStat(actual)
+            return actual
+
+        with patch.object(Path, "stat", hidden_stat):
+            rows = list(_walk_path(self.root.resolve(), Path(), set(), 100, 0))
+        self.assertEqual(rows, [("visible.md", "ok", b"visible")])
+
+    @unittest.skipUnless(os.name == "nt", "Windows hidden file attributes required")
+    def test_real_windows_hidden_files_and_directories(self):
+        hidden_file = self.put("not-dot.md", "hidden file")
+        hidden_dir = self.put("hidden-dir/inside.md", "hidden child").parent
+        self.put("visible.md", "visible")
+        index_directory(self.root, self.db)
+        self.assertEqual(status(self.db)["documents"], 3)
+        for path in (hidden_file, hidden_dir):
+            subprocess.run(["attrib", "+h", str(path)], check=True, capture_output=True)
+            self.addCleanup(subprocess.run, ["attrib", "-h", str(path)], check=True, capture_output=True)
+            self.assertTrue(path.stat().st_file_attributes & stat.FILE_ATTRIBUTE_HIDDEN)
+        result = index_directory(self.root, self.db)
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual(result["unchanged"], 1)
+        self.assertEqual(self.hits("hidden"), [])
+        self.assertEqual(self.hits("visible"), ["visible.md"])
+
+    @unittest.skipUnless(hasattr(os, "chflags") and hasattr(stat, "UF_HIDDEN"),
+                         "BSD hidden file flags required")
+    def test_real_bsd_hidden_files_and_directories(self):
+        hidden_file = self.put("not-dot.md", "hidden file")
+        hidden_dir = self.put("hidden-dir/inside.md", "hidden child").parent
+        self.put("visible.md", "visible")
+        index_directory(self.root, self.db)
+        self.assertEqual(status(self.db)["documents"], 3)
+        for path in (hidden_file, hidden_dir):
+            old = path.stat().st_flags
+            os.chflags(path, old | stat.UF_HIDDEN)
+            self.addCleanup(os.chflags, path, old)
+        result = index_directory(self.root, self.db)
+        self.assertEqual(result["removed"], 2)
+        self.assertEqual(result["unchanged"], 1)
+        self.assertEqual(self.hits("hidden"), [])
+        self.assertEqual(self.hits("visible"), ["visible.md"])
 
     def test_portable_scanner_uses_fresh_file_identity(self):
         # Windows DirEntry.stat reports zero st_dev/st_ino, unlike os.stat and

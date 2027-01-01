@@ -54,8 +54,9 @@ Use `quietdoc --help` or `quietdoc --db notes.sqlite index --help` for options.
 ## Index behavior
 
 - Recursively reads `.txt`, `.md` and `.markdown` (case-insensitive extension).
-  Files must be UTF-8, optionally with BOM. Hidden files/directories, symlinks,
-  Windows reparse points and special files are not followed. The database and
+  Files must be UTF-8, optionally with BOM. Dot-prefixed files/directories and
+  native Windows or BSD/macOS hidden attributes are excluded, as are symlinks,
+  Windows reparse points and special files. The database and
   its journal sidecars are excluded even if placed inside the indexed root.
 - Default file cap is 2 MiB; allowed limits are 1 byte to 16 MiB. Files are
   read with a hard cap and skipped if binary, invalid UTF-8 or too large.
